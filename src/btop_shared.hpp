@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -24,6 +25,7 @@ tab-size = 4
 #include <deque>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -109,17 +111,24 @@ namespace Shared {
 }
 
 #if defined(GPU_SUPPORT)
+#include "btop_panels.hpp"
 
-namespace Gpu {
+namespace Accelerator {
 	extern vector<string> box;
 	extern int width, total_height, min_width, min_height;
 	extern vector<int> x_vec, y_vec;
 	extern vector<bool> redraw;
 	extern int shown;
-	extern int count;
 	extern vector<int> shown_panels;
+	extern vector<uint8_t> active;
+}
+
+namespace Gpu {
+	using Accelerator::width;
+	extern int count;
 	extern vector<string> gpu_names;
 	extern vector<int> gpu_b_height_offsets;
+	inline bool layout_changed = false;
 	extern long long gpu_pwr_total_max;
 
 	extern std::unordered_map<string, deque<long long>> shared_gpu_percent; // averages, power/vram total
@@ -148,6 +157,8 @@ namespace Gpu {
 				 decoder_utilization = true;
 	};
 
+	enum class UtilizationSource { device, xe_pmu, xe_clients };
+
 	//* Per-device container for GPU info
 	struct gpu_info {
 		std::unordered_map<string, deque<long long>> gpu_percent = {
@@ -157,9 +168,9 @@ namespace Gpu {
 		};
 		unsigned int gpu_clock_speed; // MHz
 
-		long long pwr_usage; // mW
+		long long pwr_usage = -1; // mW
 		long long pwr_max_usage = 255000;
-		long long pwr_state;
+		long long pwr_state = 32; // NVML_PSTATE_UNKNOWN
 
 		deque<long long> temp = {0};
 		long long temp_max = 110;
@@ -175,6 +186,8 @@ namespace Gpu {
 		long long encoder_utilization = 0;
 		long long decoder_utilization = 0;
 
+		bool utilization_available = true;
+		UtilizationSource source = UtilizationSource::device;
 		gpu_info_supported supported_functions;
 
 		// vector<proc_info> graphics_processes = {}; // TODO
@@ -197,10 +210,80 @@ namespace Gpu {
 	#endif
 
 	//* Collect gpu stats and temperatures
-    auto collect(bool no_update = false) -> vector<gpu_info>&;
+	auto collect(bool no_update = false) -> vector<gpu_info>&;
+}
 
-	//* Draw contents of gpu box using <gpus> as source
-  	string draw(const gpu_info& gpu, unsigned long index, bool force_redraw, bool data_same);
+namespace Npu {
+	struct npu_info {
+		string name;
+		deque<long long> utilization = {-1};
+		bool has_power = false;
+		long long pwr_usage = -1, pwr_max_usage = 1000; // mW
+		long long pwr_percent = -1;
+	};
+
+	extern vector<npu_info> npus;
+	#ifdef __linux__
+	void collect(bool no_update, std::span<const uint8_t> active);
+	#endif
+}
+
+namespace Accelerator {
+	inline Panels panels() { return {Gpu::count, static_cast<int>(Npu::npus.size())}; }
+
+	inline auto active_gpus() { return std::span<const uint8_t>(active).first(Gpu::count); }
+	inline auto active_npus() { return std::span<const uint8_t>(active).subspan(Gpu::count); }
+
+	inline int stat_rows(int device) {
+		return device < Gpu::count ? Gpu::gpu_b_height_offsets.at(device)
+			: 1 + Npu::npus.at(device - Gpu::count).has_power;
+	}
+
+	// Expose common samples without copying either collector's histories.
+	struct Reading {
+		const deque<long long>& utilization;
+		bool has_power;
+		long long milliwatts, power_percent;
+		const Gpu::gpu_info* gpu;
+
+		const char* meter_label() const {
+			if (not gpu) return "NPU ";
+			return gpu->source == Gpu::UtilizationSource::xe_clients ? "GPU*" : "GPU ";
+		}
+		bool has_utilization() const { return not gpu or gpu->supported_functions.gpu_utilization; }
+		long long percent() const { return utilization.empty() ? -1 : utilization.back(); }
+	};
+
+	struct Data {
+		const vector<Gpu::gpu_info>& gpus;
+		const vector<Npu::npu_info>& npus;
+
+		// Keep Auto stable when an Xe card switches to the client fallback.
+		vector<int> graph_gpus(bool automatic, const vector<int>& rows, const vector<int>& shown) const {
+			vector<int> result;
+			for (size_t i = 0; i < gpus.size(); ++i) {
+				const int id = static_cast<int>(i);
+				if (automatic and (gpus[i].source != Gpu::UtilizationSource::device or std::ranges::find(rows, id) == rows.end()
+					or std::ranges::find(shown, id) != shown.end())) continue;
+				result.push_back(id);
+			}
+			return result;
+		}
+
+		Reading reading(size_t device) const {
+			if (device >= gpus.size()) {
+				const auto& npu = npus.at(device - gpus.size());
+				return {npu.utilization, npu.has_power, npu.pwr_usage, npu.pwr_percent, nullptr};
+			}
+			const auto& gpu = gpus[device];
+			const auto& power = gpu.gpu_percent.at("gpu-pwr-totals");
+			const bool has_power = gpu.supported_functions.pwr_usage;
+			return {gpu.gpu_percent.at("gpu-totals"), has_power, has_power ? gpu.pwr_usage : -1,
+				power.empty() ? -1 : power.back(), &gpu};
+		}
+	};
+
+	string draw(const Data& data, size_t index, bool force_redraw, bool data_same);
 }
 
 #endif // GPU_SUPPORT
@@ -209,6 +292,9 @@ namespace Cpu {
 	extern string box;
 	extern int x, y, width, height, min_width, min_height;
 	extern bool shown, redraw, got_sensors, cpu_temp_only, has_battery, supports_watts;
+	#ifdef GPU_SUPPORT
+	extern vector<int> inline_panels;
+	#endif
 	extern string cpuName, cpuHz;
 	extern vector<string> available_fields;
 	extern vector<string> available_sensors;
@@ -244,7 +330,7 @@ namespace Cpu {
     string draw(
 		const cpu_info& cpu,
 #if defined(GPU_SUPPORT)
-		const vector<Gpu::gpu_info>& gpu,
+		const Accelerator::Data& devices,
 #endif
 		bool force_redraw = false,
 		bool data_same = false

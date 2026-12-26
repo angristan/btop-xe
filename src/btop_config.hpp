@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -50,7 +51,7 @@ namespace Config {
 	extern const vector<string> freq_modes;
 #endif
 #ifdef GPU_SUPPORT
-	extern const  vector<string> show_gpu_values;
+	extern const vector<string> show_device_values;
 #endif
     extern const vector<string> base_10_bitrate_values;
 	extern vector<string> current_boxes;
@@ -67,6 +68,7 @@ namespace Config {
 
 	//* Check if string only contains space separated valid names for boxes and set current_boxes
 	bool set_boxes(const string& boxes);
+	string box_for_key(int key);
 
 	bool validBoxSizes(const string& boxes);
 

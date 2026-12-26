@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -81,7 +82,7 @@ namespace Draw {
 	//* Create a box and return as a string
 	string createBox(
 			const int x, const int y, const int width, const int height, string line_color = "", bool fill = false,
-			const std::string_view title = "", const std::string_view title2 = "", const int num = 0
+			const std::string_view title = "", const std::string_view title2 = "", const int num = -1
 	);
 
 	bool update_clock(bool force = false);

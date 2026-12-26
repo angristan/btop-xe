@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -56,6 +57,8 @@ tab-size = 4
 #include "../btop_shared.hpp"
 #include "../btop_tools.hpp"
 
+#include "intel_metrics.hpp"
+
 #if defined(GPU_SUPPORT)
 	// Redefining C++ keywords fortunately has a warning in clang, however it's unavoidable here
 	// since the C library uses "class" as a struct member and keywords are not allowed to be used
@@ -102,13 +105,6 @@ using namespace std::chrono_literals;
 
 namespace
 {
-
-long long get_monotonicTimeUSec()
-{
-	struct timespec time;
-	clock_gettime(CLOCK_MONOTONIC, &time);
-	return time.tv_sec * 1000000 + time.tv_nsec / 1000;
-}
 
 // Wrapper with join behavior of std::jthread to avoid -fexperimental-library
 // flag usage for Clang 19, ideally replace once flag is no longer needed.
@@ -173,8 +169,129 @@ namespace Cpu {
 
 #if defined(GPU_SUPPORT)
 
+namespace Npu {
+	vector<IntelMetrics::Npu> devices;
+
+	void init() {
+		devices = IntelMetrics::npus();
+		for (size_t i = 0; i < devices.size(); ++i) {
+			auto& npu = npus.emplace_back();
+			npu.name = "Intel NPU";
+			npu.has_power = not devices[i].power.path.empty();
+			if (i < 6) Cpu::available_fields.push_back("npu" + to_string(i));
+		}
+	}
+
+	void collect(bool no_update, std::span<const uint8_t> active) {
+		if (Runner::stopping) return;
+		for (size_t i = 0; i < devices.size(); ++i) {
+			auto& device = devices[i];
+			auto& npu = npus[i];
+			if (not active[i]) {
+				device.reset();
+				if (npu.utilization.back() >= 0) npu.utilization.push_back(-1);
+				npu.pwr_usage = npu.pwr_percent = -1;
+				continue;
+			}
+			if (no_update) continue;
+			npu.utilization.push_back(device.percent());
+			while (cmp_greater(npu.utilization.size(), max(1, Accelerator::width * 2)))
+				npu.utilization.pop_front();
+			if (not npu.has_power) continue;
+			const bool suspended = IntelMetrics::text(device.busy.parent_path() / "power/runtime_status") == "suspended";
+			const auto watts = device.power.watts(suspended);
+			npu.pwr_usage = watts < 0 or watts > 999 ? -1 : std::lround(1000 * watts);
+			npu.pwr_max_usage = max(npu.pwr_max_usage, npu.pwr_usage);
+			npu.pwr_percent = npu.pwr_usage < 0 ? -1 : std::lround(100.0 * npu.pwr_usage / npu.pwr_max_usage);
+		}
+	}
+}
+
 namespace Gpu {
 	vector<gpu_info> gpus;
+	namespace Xe {
+		vector<IntelMetrics::Xe> cards;
+		size_t first = 0;
+
+		void add_device(const IntelMetrics::Xe& device) {
+			const bool has_power = not device.power.path.empty();
+			auto& gpu = gpus.emplace_back();
+			gpu_names.emplace_back("Intel Xe");
+			gpu.source = device.pmu.type ? UtilizationSource::xe_pmu : UtilizationSource::xe_clients;
+			gpu.supported_functions = {
+				.gpu_utilization = true, .mem_utilization = false,
+				.gpu_clock = false, .mem_clock = false,
+				.pwr_usage = has_power, .pwr_state = false, .temp_info = false,
+				.mem_total = false, .mem_used = false, .pcie_txrx = false,
+				.encoder_utilization = false, .decoder_utilization = false
+			};
+			gpu.pwr_max_usage = 1000; // mW; scale to the observed peak
+			gpu.utilization_available = false;
+			gpu.gpu_percent.at("gpu-totals").push_back(-1);
+			if (has_power) gpu.gpu_percent.at("gpu-pwr-totals").push_back(-1);
+		}
+
+		void init() {
+			first = gpus.size();
+			gpu_names.resize(first);
+			cards = IntelMetrics::cards();
+			for (const auto& card : cards)
+				add_device(card);
+		}
+
+		void record(gpu_info& gpu, int percent, double watts) {
+			gpu.utilization_available = percent >= 0;
+			gpu.gpu_percent.at("gpu-totals").push_back(percent);
+			if (not gpu.supported_functions.pwr_usage) return;
+			gpu.pwr_usage = watts < 0 or watts > 999 ? -1 : std::lround(1000 * watts);
+			gpu.pwr_max_usage = max(gpu.pwr_max_usage, gpu.pwr_usage);
+			gpu.gpu_percent.at("gpu-pwr-totals").push_back(
+				gpu.pwr_usage < 0 ? -1 : std::lround(100.0 * gpu.pwr_usage / gpu.pwr_max_usage));
+		}
+
+		long long last_scan = -1;
+
+		void update_visibility() {
+			if (cards.empty()) return;
+			const auto active = Accelerator::active_gpus().subspan(first, cards.size());
+			for (size_t i = 0; i < cards.size(); ++i) {
+				auto& card = cards[i];
+				if (card.enabled == bool(active[i])) continue;
+				card.enabled = active[i];
+				if (card.enabled) last_scan = -1;
+				else {
+					card.reset();
+					auto& gpu = gpus[first + i];
+					if (gpu.utilization_available or gpu.pwr_usage >= 0) record(gpu, -1, -1);
+				}
+			}
+		}
+
+		void collect() {
+			if (rng::none_of(cards, &IntelMetrics::Xe::enabled)) return;
+			const auto now = IntelMetrics::now_us();
+			const bool refresh = last_scan < 0 or now - last_scan >= 500'000;
+			if (refresh) {
+				IntelMetrics::scan(cards);
+				last_scan = now;
+			}
+			for (size_t i = 0; i < cards.size(); ++i) {
+				auto& device = cards[i];
+				if (not device.enabled) continue;
+				auto& gpu = gpus[first + i];
+				if (not device.pmu.type) gpu.source = UtilizationSource::xe_clients;
+				const int percent = refresh ? device.percent() : gpu.gpu_percent.at("gpu-totals").back();
+				if (not gpu.supported_functions.pwr_usage and not device.power.path.empty()) {
+					// RAPL was confirmed on the first awake scan. Resize before drawing.
+					gpu.supported_functions.pwr_usage = true;
+					++gpu_b_height_offsets[first + i];
+					layout_changed = true;
+				}
+				record(gpu, percent, device.watts(refresh));
+			}
+		}
+	}
+
 	//? NVIDIA data collection
 	namespace Nvml {
 		//? NVML defines, structs & typedefs
@@ -403,9 +520,12 @@ namespace Shared {
 
 		if (shown_gpus.contains("intel")) {
 			Gpu::Intel::init();
+			Gpu::Xe::init();
 		}
 
-		if (not Gpu::gpu_names.empty()) {
+		if (v_contains(ssplit(Config::getS("shown_npus")), "intel")) Npu::init();
+
+		if (not Gpu::gpus.empty()) {
 			for (auto const& [key, _] : Gpu::gpus[0].gpu_percent)
 				Cpu::available_fields.push_back(key);
 			for (auto const& [key, _] : Gpu::shared_gpu_percent)
@@ -1029,45 +1149,17 @@ namespace Cpu {
 		return {percent, watts, seconds, status};
 	}
 
-	long long get_cpuConsumptionUJoules()
-	{
-		long long consumption = -1;
-		const auto rapl_power_usage_path = "/sys/class/powercap/intel-rapl:0/energy_uj";
-		std::ifstream file(rapl_power_usage_path);
-		if(file.good())
-		{
-			file >> consumption;
+	float get_cpuConsumptionWatts() {
+		static auto sensors = IntelMetrics::package_sensors();
+		supports_watts = not sensors.empty();
+		double total = 0;
+		bool complete = supports_watts;
+		for (auto& sensor : sensors) {
+			const auto watts = sensor.watts();
+			if (watts < 0) complete = false;
+			else total += watts;
 		}
-		return consumption;
-	}
-
-	float get_cpuConsumptionWatts()
-	{
-		static long long previous_usage = 0;
-		static long long previous_timestamp = 0;
-
-		if (previous_usage == 0)
-		{
-			previous_usage = get_cpuConsumptionUJoules();
-			previous_timestamp = get_monotonicTimeUSec();
-			supports_watts = (previous_usage > 0);
-			return 0;
-		}
-
-		if (!supports_watts)
-		{
-			return -1;
-		}
-
-		auto current_timestamp = get_monotonicTimeUSec();
-		auto current_usage = get_cpuConsumptionUJoules();
-
-		auto watts = (float)(current_usage - previous_usage) / (float)(current_timestamp - previous_timestamp);
-
-		previous_timestamp = current_timestamp;
-		previous_usage = current_usage;
-
-		return watts;
+		return complete ? static_cast<float>(total) : -1;
 	}
 
     static constexpr auto to_int(std::string_view view) {
@@ -1380,7 +1472,6 @@ namespace Gpu {
 						Logger::warning("NVML: Failed to get maximum GPU power draw, defaulting to 225W: {}", nvmlErrorString(result));
 					else {
 						gpus[i].pwr_max_usage = max_power; // RSMI reports power in microWatts
-						gpu_pwr_total_max += max_power;
 					}
 
 					//? Get temp_max
@@ -1711,7 +1802,6 @@ namespace Gpu {
 						Logger::warning("ROCm SMI: Failed to get maximum GPU power draw, defaulting to 225W");
 					else {
 						gpus_slice[i].pwr_max_usage = (long long)(max_power/1000); // RSMI reports power in microWatts
-						gpu_pwr_total_max += gpus_slice[i].pwr_max_usage;
 					}
 
 					//? Get temp_max
@@ -1911,28 +2001,14 @@ namespace Gpu {
 		bool init() {
 			if (initialized) return false;
 
-			char *gpu_path = find_intel_gpu_dir();
-			if (!gpu_path) {
-				Logger::debug("Failed to find Intel GPU sysfs path, Intel GPUs will not be detected");
-				return false;
-			}
-
-			char *gpu_device_id = get_intel_device_id(gpu_path);
-			if (!gpu_device_id) {
-				Logger::debug("Failed to find Intel GPU device ID, Intel GPUs will not be detected");
-				return false;
-			}
-
-			char *gpu_device_name = get_intel_device_name(gpu_device_id);
-			if (!gpu_device_name) {
-				Logger::warning("Failed to find Intel GPU device name in internal database");
-			}
-
-			free(gpu_device_id);
+			const auto cards = IntelMetrics::drm_devices("/sys/class/drm", "i915");
+			if (cards.empty()) return false;
+			const auto id = IntelMetrics::text(cards.front() / "device");
+			char *gpu_device_name = id.empty() ? nullptr : get_intel_device_name(id.c_str());
 
 			engines = discover_engines(device);
 			if (!engines) {
-				Logger::debug("Failed to find Intel GPU engines, Intel GPUs will not be detected");
+				Logger::debug("Failed to find i915 GPU engines");
 				free(gpu_device_name);
 				return false;
 			}
@@ -2213,7 +2289,9 @@ namespace Gpu {
 
 	//? Collect data from GPU-specific libraries
 	auto collect(bool no_update) -> vector<gpu_info>& {
-		if (Runner::stopping or (no_update and not gpus.empty())) return gpus;
+		if (Runner::stopping or gpus.empty()) return gpus;
+		Xe::update_visibility();
+		if (no_update) return gpus;
 
 		// DebugTimer gpu_timer("GPU Total");
 
@@ -2222,21 +2300,27 @@ namespace Gpu {
 		Rsmi::collect<0>(gpus.data() + Nvml::device_count); // size = Rsmi::device_count
 		Asysfs::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count); // size = Asysfs::device_count
 		Intel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count); // size = Intel::device_count
+		Xe::collect();
 
 		//* Calculate average usage
-		long long avg = 0;
+		long long avg = 0, reporting = 0;
+		long long available_power = 0;
 		long long mem_usage_total = 0;
 		long long mem_total = 0;
 		long long pwr_total = 0;
 		for (auto& gpu : gpus) {
-			if (gpu.supported_functions.gpu_utilization)
+			if (gpu.supported_functions.gpu_utilization and gpu.utilization_available) {
 				avg += gpu.gpu_percent.at("gpu-totals").back();
+				++reporting;
+			}
 			if (gpu.supported_functions.mem_used)
 				mem_usage_total += gpu.mem_used;
 			if (gpu.supported_functions.mem_total)
 				mem_total += gpu.mem_total;
-			if (gpu.supported_functions.pwr_usage)
+			if (gpu.supported_functions.pwr_usage and gpu.pwr_usage >= 0 and gpu.pwr_max_usage > 0) {
 				pwr_total += gpu.pwr_usage;
+				available_power += gpu.pwr_max_usage;
+			}
 
 			//* Trim vectors if there are more values than needed for graphs
 			if (width != 0) {
@@ -2252,19 +2336,17 @@ namespace Gpu {
 			}
 		}
 
-		shared_gpu_percent.at("gpu-average").push_back(avg / gpus.size());
+		shared_gpu_percent.at("gpu-average").push_back(reporting ? avg / reporting : -1);
 		if (mem_total != 0)
 			shared_gpu_percent.at("gpu-vram-total").push_back(static_cast<long long>(round(mem_usage_total * 100.0 / mem_total)));
-		if (gpu_pwr_total_max != 0)
-			shared_gpu_percent.at("gpu-pwr-total").push_back(clamp(static_cast<long long>(round(pwr_total * 100.0 / gpu_pwr_total_max)), 0ll, 100ll));
+		shared_gpu_percent.at("gpu-pwr-total").push_back(available_power == 0 ? -1
+			: clamp(static_cast<long long>(round(pwr_total * 100.0 / available_power)), 0ll, 100ll));
 
 		if (width != 0) {
 			while (cmp_greater(shared_gpu_percent.at("gpu-average").size(), width * 2)) shared_gpu_percent.at("gpu-average").pop_front();
 			while (cmp_greater(shared_gpu_percent.at("gpu-pwr-total").size(), width * 2)) shared_gpu_percent.at("gpu-pwr-total").pop_front();
 			while (cmp_greater(shared_gpu_percent.at("gpu-vram-total").size(), width * 2)) shared_gpu_percent.at("gpu-vram-total").pop_front();
 		}
-
-		count = gpus.size();
 
 		return gpus;
 	}

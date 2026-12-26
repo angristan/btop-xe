@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -122,10 +123,11 @@ namespace Term {
         bool net = boxes.find("net") != string::npos;
         bool proc = boxes.find("proc") != string::npos;
 	#ifdef GPU_SUPPORT
-		int gpu = 0;
-        if (Gpu::count > 0)
-        	for (char i = '0'; i <= '5'; i++)
-        		gpu += (boxes.contains("gpu"s + i) ? 1 : 0);
+		int device_height = 0;
+		for (const auto& box : Tools::ssplit(boxes)) {
+			const int i = Accelerator::panels().index(box);
+			if (i >= 0) device_height += max(Accelerator::min_height, Accelerator::stat_rows(i) + 4);
+		}
 	#endif
         int width = 0;
 		if (mem) width = Mem::min_width;
@@ -133,15 +135,15 @@ namespace Term {
 		width += (proc ? Proc::min_width : 0);
 		if (cpu and width < Cpu::min_width) width = Cpu::min_width;
 	#ifdef GPU_SUPPORT
-		if (gpu != 0 and width < Gpu::min_width) width = Gpu::min_width;
+		// Leave one graph column and both borders next to the device statistics.
+		if (device_height) width = max(width, Accelerator::min_width + 3);
 	#endif
 
 		int height = (cpu ? Cpu::min_height : 0);
 		if (proc) height += Proc::min_height;
 		else height += (mem ? Mem::min_height : 0) + (net ? Net::min_height : 0);
 	#ifdef GPU_SUPPORT
-		for (int i = 0; i < gpu; i++)
-			height += Gpu::gpu_b_height_offsets[i] + 4;
+		height += device_height;
 	#endif
 
 		return { width, height };

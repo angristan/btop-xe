@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -181,7 +182,13 @@ namespace Menu {
 		{"2", "Toggle MEM box."},
 		{"3", "Toggle NET box."},
 		{"4", "Toggle PROC box."},
-		{"5", "Toggle GPU box."},
+	#ifdef GPU_SUPPORT
+		#ifdef __linux__
+		{"5-0", "Toggle device boxes (GPUs, then NPUs)."},
+		#else
+		{"5-0", "Toggle GPU boxes."},
+		#endif
+	#endif
 		{"d", "Toggle disks view in MEM box."},
 		{"F2, o", "Shows options."},
 		{"F1, ?, h", "Shows this window."},
@@ -298,7 +305,10 @@ namespace Menu {
 				"",
 				"Available values are \"cpu mem net proc\".",
 			#ifdef GPU_SUPPORT
-				"Or \"gpu0\" through \"gpu5\" for GPU boxes.",
+				"GPU boxes: \"gpu0\" through \"gpu5\".",
+				#ifdef __linux__
+				"NPU boxes: \"npu0\" through \"npu5\".",
+				#endif
 			#endif
 				"Separate values with whitespace.",
 				"",
@@ -424,7 +434,7 @@ namespace Menu {
 			{"cpu_graph_upper",
 				"Cpu upper graph.",
 				"",
-				"Sets the CPU/GPU stat shown in upper half of",
+				"Sets the stat shown in the upper half of",
 				"the CPU graph.",
 				"",
 				"CPU:",
@@ -434,7 +444,9 @@ namespace Menu {
 				"+ more depending on kernel.",
 		#ifdef GPU_SUPPORT
 				"",
-				"GPU:",
+				#ifdef __linux__
+				"\"npu0\" = First NPU's utilization.",
+				#endif
 				"\"gpu-totals\" = GPU usage split by device.",
 				"\"gpu-vram-totals\" = VRAM usage split by GPU.",
 				"\"gpu-pwr-totals\" = Power usage split by GPU.",
@@ -447,8 +459,10 @@ namespace Menu {
 			{"cpu_graph_lower",
 				"Cpu lower graph.",
 				"",
-				"Sets the CPU/GPU stat shown in lower half of",
-				"the CPU graph.",
+				"Sets the lower half of the CPU graph.",
+				#if defined(GPU_SUPPORT) && defined(__linux__)
+				"\"Auto\" skips Xe and NPU history.",
+				#endif
 				"",
 				"CPU:",
 				"\"total\" = Total cpu usage.",
@@ -457,8 +471,10 @@ namespace Menu {
 				"+ more depending on kernel.",
 		#ifdef GPU_SUPPORT
 				"",
-				"GPU:",
-				"\"gpu-totals\" = GPU usage split/device. (Auto)",
+				#ifdef __linux__
+				"\"npu0\" = First NPU's utilization.",
+				#endif
+				"\"gpu-totals\" = GPU usage split by device.",
 				"\"gpu-vram-totals\" = VRAM usage split by GPU.",
 				"\"gpu-pwr-totals\" = Power usage split by GPU.",
 				"\"gpu-average\" = Avg usage of all GPUs.",
@@ -480,15 +496,26 @@ namespace Menu {
 					"True or False."},
 		#ifdef GPU_SUPPORT
 			{"show_gpu_info",
-					"Show gpu info in cpu box.",
+					"Show GPU meters in the CPU box.",
 					"",
-					"Toggles gpu stats in cpu box and the",
-					"gpu graph (if \"cpu_graph_lower\" is set to",
-					"\"Auto\").",
+				#ifdef __linux__
+					"Xe uses device-wide counters if allowed.",
+					"GPU* shows usage by visible Xe clients.",
+				#endif
+					"\"Auto\" skips GPUs with their own box.",
+					"\"On\" shows all GPUs if space allows.",
+					"\"Off\" hides GPU meters."},
+			#ifdef __linux__
+			{"show_npu_info",
+					"Show NPU meters in the CPU box.",
 					"",
-					"\"Auto\" to show when no gpu box is shown.",
-					"\"On\" to always show.",
-					"\"Off\" to never show."},
+					"\"Auto\" skips NPUs with their own box.",
+					"\"On\" shows all NPUs if space allows.",
+					"\"Off\" hides NPU meters.",
+					"",
+					"Select npu0 as a CPU graph to see",
+					"NPU history without a separate box."},
+			#endif
 		#endif
 			{"check_temp",
 				"Enable cpu temperature reporting.",
@@ -569,8 +596,7 @@ namespace Menu {
 			{"show_cpu_watts",
 				"Shows the CPU power consumption in watts.",
 				"",
-				"Requires running `make setcap` or",
-				"`make setuid` or running with sudo.",
+				"Requires readable energy counters.",
 				"",
 				"True or False."},
 		},
@@ -594,6 +620,18 @@ namespace Menu {
 				"\"default\", \"braille\", \"block\" or \"tty\".",
 				"",
 				"\"default\" for the general default symbol.",},
+		#ifdef __linux__
+			{"npu_mirror_graph",
+				"Horizontally mirror the NPU graph.",
+				"",
+				"True or False."},
+			{"graph_symbol_npu",
+				"Graph symbol for NPU boxes.",
+				"",
+				"\"default\", \"braille\", \"block\" or \"tty\".",
+				"",
+				"\"default\" uses the general graph symbol."},
+		#endif
 			{"gpu_mirror_graph",
 				"Horizontally mirror the GPU graph.",
 				"",
@@ -607,6 +645,15 @@ namespace Menu {
 				"Separate values with whitespace.",
 				"",
 				"A restart is required to apply changes."},
+		#ifdef __linux__
+			{"shown_npus",
+				"Set which NPU vendors to show.",
+				"",
+				"Use \"intel\" for Intel NPUs.",
+				"Leave empty to disable NPU monitoring.",
+				"",
+				"Restart btop to apply changes."},
+		#endif
 			{"custom_gpu_name0",
 				"Custom gpu0 model name in gpu stats box.",
 				"",
@@ -1128,12 +1175,11 @@ namespace Menu {
 			return Closed;
 	}
 
-	static int sizeError(const string& key) {
+	static int layoutError(const string& key) {
 		if (redraw) {
 			vector<string> cont_vec {
 				Fx::b + Theme::g("used")[100] + "Error:" + Theme::c("main_fg") + Fx::ub,
-				"Terminal size too small to" + Fx::reset,
-				"display menu or box!" + Fx::reset };
+				currentMenu == PresetError ? Config::validError : "Terminal too small for this menu or box." };
 
 			messageBox = Menu::msgBox{45, 0, cont_vec, "error"};
 			Global::overlay = messageBox();
@@ -1346,8 +1392,12 @@ static int optionsMenu(const string& key) {
 	        {"base_10_bitrate", std::cref(Config::base_10_bitrate_values)},
 			{"disable_presets", std::cref(Config::disable_preset_options)},
 		#ifdef GPU_SUPPORT
-			{"show_gpu_info", std::cref(Config::show_gpu_values)},
+			{"show_gpu_info", std::cref(Config::show_device_values)},
 			{"graph_symbol_gpu", std::cref(Config::valid_graph_symbols_def)},
+			#ifdef __linux__
+			{"show_npu_info", std::cref(Config::show_device_values)},
+			{"graph_symbol_npu", std::cref(Config::valid_graph_symbols_def)},
+			#endif
 		#endif
 		};
 		auto tty_mode = Config::getB("tty_mode");
@@ -1587,7 +1637,8 @@ static int optionsMenu(const string& key) {
 					else if (option == "base_10_bitrate") {
 						recollect = true;
 					}
-					else if (is_in(option, "proc_sorting", "cpu_sensor", "show_gpu_info") or option.starts_with("graph_symbol") or option.starts_with("cpu_graph_"))
+					else if (is_in(option, "proc_sorting", "cpu_sensor", "show_gpu_info", "show_npu_info")
+							or option.starts_with("graph_symbol") or option.starts_with("cpu_graph_"))
 						screen_redraw = true;
 					else if (option == "disable_presets" and optList.at(i) != "Off") {
 						atomic_wait(Runner::active);
@@ -1636,7 +1687,9 @@ static int optionsMenu(const string& key) {
 
 			//? Category buttons
 			out += Mv::to(y+7, x+4);
-		#ifdef GPU_SUPPORT
+		#if defined(GPU_SUPPORT) && defined(__linux__)
+			for (int i = 0; const auto& m : {"general", "cpu", "gpu/npu", "mem", "net", "proc"}) {
+		#elif defined(GPU_SUPPORT)
 			for (int i = 0; const auto& m : {"general", "cpu", "gpu", "mem", "net", "proc"}) {
 		#else
 			for (int i = 0; const auto& m : {"general", "cpu", "mem", "net", "proc"}) {
@@ -1645,7 +1698,7 @@ static int optionsMenu(const string& key) {
 						? Theme::c("hi_fg") + '[' + Theme::c("title") + m + Theme::c("hi_fg") + ']'
 						: Theme::c("hi_fg") + to_string(i + 1) + Theme::c("title") + m + ' ')
 				#ifdef GPU_SUPPORT
-					+ Mv::r(7);
+					+ Mv::r(std::string_view(m) == "gpu/npu" ? 3 : 7);
 				#else
 					+ Mv::r(10);
 				#endif
@@ -1905,7 +1958,7 @@ static int optionsMenu(const string& key) {
 
 	//* Add menus here and update enum Menus in header
 	const auto menuFunc = vector{
-		ref(sizeError),
+		ref(layoutError),
 		ref(signalChoose),
 		ref(signalSend),
 		ref(signalReturn),
@@ -1913,8 +1966,9 @@ static int optionsMenu(const string& key) {
 		ref(helpMenu),
 		ref(reniceMenu),
 		ref(mainMenu),
+		ref(layoutError),
 	};
-	bitset<8> menuMask;
+	bitset<MenuCount> menuMask;
 
 	void process(const std::string_view key) {
 		if (menuMask.none()) {

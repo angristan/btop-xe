@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -141,11 +142,6 @@ void term_resize(bool force) {
 		if (force and refreshed) force = false;
 	}
 	else return;
-#ifdef GPU_SUPPORT
-	static const array<string, 10> all_boxes = {"gpu5", "cpu", "mem", "net", "proc", "gpu0", "gpu1", "gpu2", "gpu3", "gpu4"};
-#else
-	static const array<string, 5> all_boxes = {"", "cpu", "mem", "net", "proc"};
-#endif
 	Global::resized = true;
 	if (Runner::active) Runner::stop();
 	Term::refresh();
@@ -184,13 +180,8 @@ void term_resize(bool force) {
 				if (key == "q")
 					clean_quit(0);
 				else if (key.size() == 1 and isint(key)) {
-					auto intKey = stoi(key);
-				#ifdef GPU_SUPPORT
-					if ((intKey == 0 and Gpu::count >= 5) or (intKey >= 5 and intKey - 4 <= Gpu::count)) {
-				#else
-					if (intKey > 0 and intKey < 5) {
-				#endif
-						const auto& box = all_boxes.at(intKey);
+					const auto box = Config::box_for_key(key.front() - '0');
+					if (not box.empty()) {
 						Config::current_preset.reset();
 						Config::toggle_box(box);
 						boxes = Config::getS("shown_boxes");
@@ -507,26 +498,24 @@ namespace Runner {
 			//* Run collection and draw functions for all boxes
 			try {
 #if defined(GPU_SUPPORT)
-				//? GPU data collection
-				const bool gpu_in_cpu_panel = Gpu::gpu_names.size() > 0 and (
-					Config::getS("cpu_graph_lower").starts_with("gpu-")
-					or (Config::getS("cpu_graph_lower") == "Auto")
-					or Config::getS("cpu_graph_upper").starts_with("gpu-")
-					or (Gpu::shown == 0 and Config::getS("show_gpu_info") != "Off")
-				);
+				const auto panels = Accelerator::panels();
+				vector<size_t> device_panels;
+				for (size_t i = 0; i < Accelerator::shown_panels.size(); ++i)
+					if (v_contains(conf.boxes, panels.name(Accelerator::shown_panels[i]))) device_panels.push_back(i);
 
-				vector<unsigned int> gpu_panels = {};
-				for (auto& box : conf.boxes)
-					if (box.starts_with("gpu"))
-						gpu_panels.push_back(box.back()-'0');
-
-				vector<Gpu::gpu_info> gpus;
-				if (gpu_in_cpu_panel or not gpu_panels.empty()) {
-					if (Global::debug) debug_timer("gpu", collect_begin);
-					gpus = Gpu::collect(conf.no_update);
-					if (Global::debug) debug_timer("gpu", collect_done);
-				}
-				auto& gpus_ref = gpus;
+				const bool update = not conf.no_update and (v_contains(conf.boxes, "cpu") or not device_panels.empty());
+				if (Global::debug) debug_timer("accel", collect_begin);
+				const vector<Gpu::gpu_info> empty;
+				const bool sample_gpu = update and std::ranges::any_of(Accelerator::active_gpus(), std::identity{});
+				const auto& gpus = panels.gpus ? Gpu::collect(not sample_gpu) : empty;
+				// Finish collecting this frame before resizing for newly available
+				// GPU sensors. The resize redraw reuses the collected samples.
+				if (Gpu::layout_changed) pause_output = true;
+				#ifdef __linux__
+				if (panels.npus) Npu::collect(not update, Accelerator::active_npus());
+				#endif
+				const Accelerator::Data devices{gpus, Npu::npus};
+				if (Global::debug) debug_timer("accel", collect_done);
 #endif // GPU_SUPPORT
 
 				//? CPU
@@ -552,7 +541,7 @@ namespace Runner {
 							output += Cpu::draw(
 								cpu,
 #if defined(GPU_SUPPORT)
-								gpus_ref,
+								devices,
 #endif // GPU_SUPPORT
 								conf.force_redraw,
 								conf.no_update
@@ -566,20 +555,20 @@ namespace Runner {
 					}
 				}
 			#ifdef GPU_SUPPORT
-				//? GPU
-				if (not gpu_panels.empty() and not gpus_ref.empty()) {
+				//? GPU and NPU panels
+				if (not device_panels.empty()) {
 					try {
-						if (Global::debug) debug_timer("gpu", draw_begin_only);
+						if (Global::debug) debug_timer("accel", draw_begin_only);
 
 						//? Draw box
 						if (not pause_output)
-							for (unsigned long i = 0; i < gpu_panels.size(); ++i)
-								output += Gpu::draw(gpus_ref[gpu_panels[i]], i, conf.force_redraw, conf.no_update);
+							for (size_t i : device_panels)
+								output += Accelerator::draw(devices, i, conf.force_redraw, conf.no_update);
 
-						if (Global::debug) debug_timer("gpu", draw_done);
+						if (Global::debug) debug_timer("accel", draw_done);
 					}
 					catch (const std::exception& e) {
-                        throw std::runtime_error("Gpu:: -> " + string{e.what()});
+						throw std::runtime_error("Accelerator:: -> " + string{e.what()});
 					}
 				}
 			#endif
@@ -655,6 +644,14 @@ namespace Runner {
 				continue;
 			}
 
+		#ifdef GPU_SUPPORT
+			if (Gpu::layout_changed) {
+				Gpu::layout_changed = false;
+				Global::resized = true;
+				Input::interrupt();
+				continue;
+			}
+		#endif
 			if (redraw or conf.force_redraw) {
 				empty_bg.clear();
 				redraw = false;
@@ -673,7 +670,7 @@ namespace Runner {
 						"{mv3}{hiFg}2 {mainFg}| Show MEM box"
 						"{mv4}{hiFg}3 {mainFg}| Show NET box"
 						"{mv5}{hiFg}4 {mainFg}| Show PROC box"
-						"{mv6}{hiFg}5-0 {mainFg}| Show GPU boxes"
+						"{mv6}{hiFg}5-0 {mainFg}| Show GPU/NPU boxes"
 						"{mv7}{hiFg}esc {mainFg}| Show menu"
 						"{mv8}{hiFg}q {mainFg}| Quit",
 						"banner"_a = Draw::banner_gen(y, 0, true),
@@ -700,7 +697,7 @@ namespace Runner {
 				);
 				static auto loc = std::locale(std::locale::classic(), new MyNumPunct);
 			#ifdef GPU_SUPPORT
-				for (const string name : {"cpu", "mem", "net", "proc", "gpu", "total"}) {
+				for (const string name : {"cpu", "mem", "net", "proc", "accel", "total"}) {
 			#else
 				for (const string name : {"cpu", "mem", "net", "proc", "total"}) {
 			#endif
@@ -1076,7 +1073,10 @@ static auto configure_tty_mode(std::optional<bool> force_tty) {
 	Config::presetsValid(Config::getS("presets"));
 	if (cli.preset.has_value()) {
 		Config::current_preset = min(static_cast<std::int32_t>(cli.preset.value()), static_cast<std::int32_t>(Config::preset_list.size() - 1));
-		Config::apply_preset(Config::preset_list.at(Config::current_preset.value()));
+		if (not Config::apply_preset(Config::preset_list.at(Config::current_preset.value()))) {
+			Logger::warning("{}", Config::validError);
+			Config::current_preset.reset();
+		}
 	}
 
 	{

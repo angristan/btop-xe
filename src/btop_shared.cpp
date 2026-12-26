@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -81,7 +82,11 @@ namespace Cpu {
 }
 
 #ifdef GPU_SUPPORT
+namespace Npu {
+	vector<npu_info> npus;
+}
 namespace Gpu {
+	int count = 0;
 	vector<string> gpu_names;
 	vector<int> gpu_b_height_offsets;
 	std::unordered_map<string, deque<long long>> shared_gpu_percent = {

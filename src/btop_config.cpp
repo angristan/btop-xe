@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -53,6 +54,9 @@ const vector<string> Config::valid_boxes = {
 	"cpu", "mem", "net", "proc"
 #ifdef GPU_SUPPORT
 	,"gpu0", "gpu1", "gpu2", "gpu3", "gpu4", "gpu5"
+	#ifdef __linux__
+	,"npu0", "npu1", "npu2", "npu3", "npu4", "npu5"
+	#endif
 #endif
 };
 const vector<string> Config::temp_scales = { "celsius", "fahrenheit", "kelvin", "rankine" };
@@ -60,7 +64,7 @@ const vector<string> Config::temp_scales = { "celsius", "fahrenheit", "kelvin", 
 const vector<string> Config::freq_modes = { "first", "range", "lowest", "highest", "average" };
 #endif
 #ifdef GPU_SUPPORT
-const vector<string> Config::show_gpu_values = { "Auto", "On", "Off" };
+const vector<string> Config::show_device_values = { "Auto", "On", "Off" };
 #endif
 const vector<string> Config::base_10_bitrate_values = { "Auto", "True", "False" };
 const vector<string> Config::disable_preset_options = { "Off", "Default", "Custom", "All" };
@@ -111,6 +115,9 @@ namespace Config {
 		{"graph_symbol_cpu", 	"# Graph symbol to use for graphs in cpu box, \"default\", \"braille\", \"block\" or \"tty\"."},
 #ifdef GPU_SUPPORT
 		{"graph_symbol_gpu", 	"# Graph symbol to use for graphs in gpu box, \"default\", \"braille\", \"block\" or \"tty\"."},
+	#ifdef __linux__
+		{"graph_symbol_npu",	"# Graph symbol for NPU boxes: \"default\", \"braille\", \"block\" or \"tty\"."},
+	#endif
 #endif
 		{"graph_symbol_mem", 	"# Graph symbol to use for graphs in cpu box, \"default\", \"braille\", \"block\" or \"tty\"."},
 
@@ -118,7 +125,14 @@ namespace Config {
 
 		{"graph_symbol_proc", 	"# Graph symbol to use for graphs in cpu box, \"default\", \"braille\", \"block\" or \"tty\"."},
 
-		{"shown_boxes", 		"#* Manually set which boxes to show. Available values are \"cpu mem net proc\" and \"gpu0\" through \"gpu5\", separate values with whitespace."},
+		{"shown_boxes",			"#* Separate box names with whitespace. Available boxes: \"cpu mem net proc\"."
+	#ifdef GPU_SUPPORT
+								"\n#* GPU boxes: \"gpu0\" through \"gpu5\"."
+		#ifdef __linux__
+								"\n#* NPU boxes: \"npu0\" through \"npu5\"."
+		#endif
+	#endif
+		},
 
 		{"update_ms", 			"#* Update time in milliseconds, recommended 2000 ms or above for better sample times for graphs."},
 
@@ -160,7 +174,10 @@ namespace Config {
 		{"cpu_graph_lower", 	"#* Sets the CPU stat shown in lower half of the CPU graph, \"total\" is always available.\n"
 								"#* Select from a list of detected attributes from the options menu."},
 	#ifdef GPU_SUPPORT
-		{"show_gpu_info",		"#* If gpu info should be shown in the cpu box. Available values = \"Auto\", \"On\" and \"Off\"."},
+		{"show_gpu_info",		"#* Show GPU meters in the CPU box. \"Auto\" skips GPUs with their own box. \"On\" shows all GPUs if space allows. \"Off\" hides GPU meters."},
+		#ifdef __linux__
+		{"show_npu_info",		"#* Show NPU meters in the CPU box. \"Auto\" skips NPUs with their own box. \"On\" shows all NPUs if space allows. \"Off\" hides NPU meters."},
+		#endif
 	#endif
 		{"cpu_invert_lower", 	"#* Toggles if the lower CPU graph should be inverted."},
 
@@ -170,7 +187,7 @@ namespace Config {
 
 		{"show_uptime", 		"#* Shows the system uptime in the CPU box."},
 
-		{"show_cpu_watts",		"#* Shows the CPU package current power consumption in watts. Requires running `make setcap` or `make setuid` or running with sudo."},
+		{"show_cpu_watts",		"#* Show CPU package power in watts when energy counters are readable."},
 
 		{"check_temp", 			"#* Show cpu temperature."},
 
@@ -264,6 +281,10 @@ namespace Config {
 								"#* Measure PCIe throughput on AMD cards, may impact performance on certain cards."},
 		{"gpu_mirror_graph",	"#* Horizontally mirror the GPU graph."},
 		{"shown_gpus",			"#* Set which GPU vendors to show. Available values are \"nvidia amd intel apple\""},
+		#ifdef __linux__
+		{"npu_mirror_graph",	"#* Horizontally mirror the NPU graph."},
+		{"shown_npus",			"#* NPU vendors to monitor. Use \"intel\" for Intel NPUs. Leave empty to disable NPU monitoring. Restart btop to apply changes."},
+		#endif
 		{"custom_gpu_name0",	"#* Custom gpu0 model name, empty string to disable."},
 		{"custom_gpu_name1",	"#* Custom gpu1 model name, empty string to disable."},
 		{"custom_gpu_name2",	"#* Custom gpu2 model name, empty string to disable."},
@@ -313,7 +334,12 @@ namespace Config {
 		{"custom_gpu_name4", ""},
 		{"custom_gpu_name5", ""},
 		{"show_gpu_info", "Auto"},
-		{"shown_gpus", "nvidia amd intel apple"}
+		{"shown_gpus", "nvidia amd intel apple"},
+		#ifdef __linux__
+		{"show_npu_info", "Auto"},
+		{"shown_npus", "intel"},
+		{"graph_symbol_npu", "default"},
+		#endif
 	#endif
 	};
 	std::unordered_map<std::string_view, string> stringsTmp;
@@ -378,6 +404,9 @@ namespace Config {
 		{"nvml_measure_pcie_speeds", true},
 		{"rsmi_measure_pcie_speeds", true},
 		{"gpu_mirror_graph", true},
+		#ifdef __linux__
+		{"npu_mirror_graph", true},
+		#endif
 	#endif
 		{"terminal_sync", true},
 		{"save_config_on_exit", true},
@@ -495,7 +524,7 @@ namespace Config {
 					validError = "Malformatted preset in config value presets!";
 					return false;
 				}
-				if (not is_in(vals.at(0), "cpu", "mem", "net", "proc", "gpu0", "gpu1", "gpu2", "gpu3", "gpu4", "gpu5")) {
+				if (not v_contains(valid_boxes, vals.at(0))) {
 					validError = "Invalid box name in config value presets!";
 					return false;
 				}
@@ -527,9 +556,15 @@ namespace Config {
 
 		auto min_size = Term::get_min_size(boxes);
 		if (Term::width < min_size.at(0) or Term::height < min_size.at(1)) {
+			validError = "Terminal too small for this preset.";
 			return false;
 		}
 
+		// Check device availability before changing positions or graph symbols.
+		if (not set_boxes(boxes)) {
+			validError = "Preset has missing or duplicate boxes.";
+			return false;
+		}
 		for (const auto& box : ssplit(preset, ',')) {
 			const auto& vals = ssplit(box, ':');
 			if (vals.at(0) == "cpu") {
@@ -541,16 +576,15 @@ namespace Config {
 			}
 			if (vals.at(0).starts_with("gpu")) {
 				set("graph_symbol_gpu", vals.at(2));
+			} else if (vals.at(0).starts_with("npu")) {
+				set("graph_symbol_npu", vals.at(2));
 			} else {
 				set(strings.find("graph_symbol_" + vals.at(0))->first, vals.at(2));
 			}
 		}
 
-		if (set_boxes(boxes)) {
-			set("shown_boxes", boxes);
-			return true;
-		}
-		return false;
+		set("shown_boxes", boxes);
+		return true;
 	}
 
 	void lock() {
@@ -623,8 +657,8 @@ namespace Config {
 		}
 
 	#ifdef GPU_SUPPORT
-		else if (name == "show_gpu_info" and not v_contains(show_gpu_values, value))
-			validError = "Invalid value for show_gpu_info: " + value;
+		else if (is_in(name, "show_gpu_info", "show_npu_info") and not v_contains(show_device_values, value))
+			validError = fmt::format("Invalid value for {}: {}", name, value);
 	#endif
 
 		else if (name == "presets" and not presetsValid(value))
@@ -725,15 +759,21 @@ namespace Config {
 		locked = false;
 	}
 
+	string box_for_key(int key) {
+		if (key >= 1 and key <= 4) return valid_boxes.at(key - 1);
+	#ifdef GPU_SUPPORT
+		return Accelerator::panels().for_key(key);
+	#else
+		return {};
+	#endif
+	}
+
 	bool set_boxes(const string& boxes) {
 		auto new_boxes = ssplit(boxes);
 		for (auto& box : new_boxes) {
-			if (not v_contains(valid_boxes, box)) return false;
+			if (not v_contains(valid_boxes, box) or rng::count(new_boxes, box) != 1) return false;
 		#ifdef GPU_SUPPORT
-			if (box.starts_with("gpu")) {
-				int gpu_num = stoi(box.substr(3)) + 1;
-				if (gpu_num > Gpu::count) return false;
-			}
+			if ((box.starts_with("gpu") or box.starts_with("npu")) and Accelerator::panels().index(box) < 0) return false;
 		#endif
 		}
 		current_boxes = std::move(new_boxes);

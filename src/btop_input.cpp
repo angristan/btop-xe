@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -237,19 +238,11 @@ namespace Input {
 					return;
 				}
 				else if (key.size() == 1 and isint(key)) {
-					auto intKey = std::atoi(key.data());
-				#ifdef GPU_SUPPORT
-					static const array<string, 10> boxes = {"gpu5", "cpu", "mem", "net", "proc", "gpu0", "gpu1", "gpu2", "gpu3", "gpu4"};
-					if ((intKey == 0 and Gpu::count < 5) or (intKey >= 5 and intKey - 4 > Gpu::count))
-						return;
-				#else
-				static const array<string, 10> boxes = {"", "cpu", "mem", "net", "proc"};
-					if (intKey == 0 or intKey > 4)
-						return;
-				#endif
+					const auto box = Config::box_for_key(key.front() - '0');
+					if (box.empty()) return;
 					atomic_wait(Runner::active);
 
-					if (not Config::toggle_box(boxes.at(intKey))) {
+					if (not Config::toggle_box(box)) {
 						Menu::show(Menu::Menus::SizeError);
 						return;
 					}
@@ -274,7 +267,7 @@ namespace Input {
 					else Config::current_preset = (key == "p") ? first_preset : Config::preset_list.size() - 1;
 					if (Config::current_preset == old_preset) return;
 					if (not Config::apply_preset(Config::preset_list.at(Config::current_preset.value()))) {
-						Menu::show(Menu::Menus::SizeError);
+						Menu::show(Menu::Menus::PresetError);
 						Config::current_preset = old_preset;
 						return;
 					}

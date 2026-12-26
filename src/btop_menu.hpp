@@ -1,4 +1,5 @@
 /* Copyright 2021 Aristocratos (jakob@qvantnet.com)
+   Modified for btop-xe: Intel accelerator and power monitoring.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -76,8 +77,6 @@ namespace Menu {
         int getY() const { return y; }
 	};
 
-	extern bitset<8> menuMask;
-
 	//* Enum for functions in vector menuFuncs
 	enum Menus {
 		SizeError,
@@ -87,8 +86,11 @@ namespace Menu {
 		Options,
 		Help,
 	    Renice,
-		Main
+		Main,
+		PresetError,
+		MenuCount
 	};
+	extern bitset<MenuCount> menuMask;
 
 	//* Handles redirection of input for menu functions and handles return codes
 	void process(const std::string_view key = "");

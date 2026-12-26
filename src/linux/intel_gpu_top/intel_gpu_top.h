@@ -1,3 +1,4 @@
+// Modified for btop-xe: Intel accelerator and power monitoring.
 #ifndef INTEL_GPU_TOP_H
 #define INTEL_GPU_TOP_H
 
@@ -88,8 +89,6 @@ int pmu_init(struct engines *engines);
 void pmu_sample(struct engines *engines);
 double pmu_calc(struct pmu_pair *p, double d, double t, double s);
 
-char* find_intel_gpu_dir();
-char* get_intel_device_id(const char* vendor_path);
 char *get_intel_device_name(const char *device_id);
 
 #endif
